@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">CloseBy LDR</string>
+    <string name="widget_name">Momen Pasangan</string>
+    <string name="widget_description">Tampilkan foto, doodle, dan mood terbaru pasangan langsung di Home Screen (2x2 &amp; 4x2).</string>
+</resources>
