@@ -1,0 +1,431 @@
+rules_version = '2';
+
+// =============================================================================
+// Assumed Data Model
+// =============================================================================
+//
+// Collection: users/{uid}
+// Document ID: Firebase Auth UID
+// Fields:
+//   - displayName: string (required, 1..50 chars) - user nickname
+//   - photoUrl: string | null (optional, <= 500 chars, empty or https://) - avatar URL
+//   - fcmToken: string | null (optional, <= 500 chars) - FCM registration token
+//   - roomId: string | null (optional, valid Firestore ID <= 128 chars) - active room pointer;
+//             can only be set to a room where auth.uid is in rooms/{roomId}.memberUids
+//   - webPushSubscription: map | null (optional) - Phase 2 Web Push subscription for iPhone PWA:
+//             { endpoint: string (15..1000 chars, https://),
+//               keys: { p256dh: string (20..200 chars), auth: string (10..100 chars) } }
+//   - updatedAt: timestamp (required) - last profile update time
+//
+// Collection: invites/{code}
+// Document ID: 6-character uppercase alphanumeric invite code (^[A-Z0-9]{6}$)
+// Fields (immutable; no updates allowed):
+//   - creatorUid: string (required, must equal auth.uid)
+//   - roomId: string (required, valid Firestore ID <= 128 chars, solo unpaired room)
+//   - createdAt: timestamp (required)
+//   - expiresAt: timestamp (required, > createdAt, <= createdAt + 25h, <= request.time + 48h)
+//
+// Collection: rooms/{roomId}
+// Document ID: Firestore auto-ID (^[a-zA-Z0-9_-]{1,128}$)
+// Fields:
+//   - memberUids: list<string> (required, 1..2 UIDs; transitions: [A] -> [A,B] -> [B] or [A])
+//   - widgetSecret: string (required, 24..128 chars, immutable after create)
+//   - activeInviteCode: string | null (required, 6-char code or null; cleared to null on join,
+//                       cannot be regenerated once null or once any moment exists)
+//   - createdAt: timestamp (required, immutable after create)
+//   - latestMoment: map | null (required, null on create; strict moment schema on update)
+//   - memberMoods: map<uid, { mood: string(1..30), updatedAt: timestamp }> (required, empty on create)
+//
+// Subcollection: rooms/{roomId}/moments/{momentId}
+// Document ID: Firestore auto-ID
+// Fields (immutable; no updates allowed):
+//   - senderUid: string (required, must equal auth.uid)
+//   - type: string (required, enum: 'PHOTO' | 'DOODLE')
+//   - imageUrl: string (required, 10..1000 chars, Cloudinary cloud `uvxsqxjn` HTTPS URL)
+//   - caption: string | null (optional, <= 40 chars)
+//   - createdAt: timestamp (required)
+//
+// =============================================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // -------------------------------------------------------------------------
+    // Core Auth & Format Helpers
+    // -------------------------------------------------------------------------
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isValidFirestoreId(id) {
+      return id is string && id.matches('^[a-zA-Z0-9_-]{1,128}$');
+    }
+
+    function isValidInviteCode(code) {
+      return code is string && code.matches('^[A-Z0-9]{6}$');
+    }
+
+    // -------------------------------------------------------------------------
+    // Room Membership & Relationship Helpers (Authoritative via rooms/{roomId})
+    // -------------------------------------------------------------------------
+    function isUidInRoomData(roomData, uid) {
+      return 'memberUids' in roomData
+        && roomData.memberUids is list
+        && uid in roomData.memberUids;
+    }
+
+    function isRoomMember(roomData) {
+      return isSignedIn() && isUidInRoomData(roomData, request.auth.uid);
+    }
+
+    function areBothRoomMembers(roomData, uidA, uidB) {
+      return 'memberUids' in roomData
+        && roomData.memberUids is list
+        && uidA in roomData.memberUids
+        && uidB in roomData.memberUids;
+    }
+
+    function isMemberOfExistingRoom(roomId) {
+      return isSignedIn()
+        && isValidFirestoreId(roomId)
+        && exists(/databases/$(database)/documents/rooms/$(roomId))
+        && isRoomMember(get(/databases/$(database)/documents/rooms/$(roomId)).data);
+    }
+
+    function isMemberOfRoomAfter(roomId, uid) {
+      return isValidFirestoreId(roomId)
+        && existsAfter(/databases/$(database)/documents/rooms/$(roomId))
+        && isUidInRoomData(
+          getAfter(/databases/$(database)/documents/rooms/$(roomId)).data,
+          uid
+        );
+    }
+
+    // Verifies partner read access directly against authoritative rooms/{roomId}.memberUids
+    // (never trusts the caller's client-writable users/{auth.uid}.roomId).
+    function isSameRoomPartner(otherUid, otherUserData) {
+      return isSignedIn()
+        && 'roomId' in otherUserData
+        && isValidFirestoreId(otherUserData.roomId)
+        && exists(/databases/$(database)/documents/rooms/$(otherUserData.roomId))
+        && areBothRoomMembers(
+          get(/databases/$(database)/documents/rooms/$(otherUserData.roomId)).data,
+          request.auth.uid,
+          otherUid
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Domain Validators (Called in BOTH create and update rules)
+    // -------------------------------------------------------------------------
+    function isValidWebPushKeys(pushKeys) {
+      return pushKeys is map
+        && pushKeys.keys().hasOnly(['p256dh', 'auth'])
+        && pushKeys.keys().hasAll(['p256dh', 'auth'])
+        && pushKeys.p256dh is string
+        && pushKeys.p256dh.size() >= 20
+        && pushKeys.p256dh.size() <= 200
+        && pushKeys.auth is string
+        && pushKeys.auth.size() >= 10
+        && pushKeys.auth.size() <= 100;
+    }
+
+    function isValidWebPushSubscription(sub) {
+      return sub is map
+        && sub.keys().hasOnly(['endpoint', 'keys'])
+        && sub.keys().hasAll(['endpoint', 'keys'])
+        && sub.endpoint is string
+        && sub.endpoint.size() >= 15
+        && sub.endpoint.size() <= 1000
+        && sub.endpoint.matches('^https://.*')
+        && isValidWebPushKeys(sub['keys']);
+    }
+
+    function isValidUserPayload(data) {
+      return data.keys().hasOnly(['displayName', 'photoUrl', 'fcmToken', 'roomId', 'updatedAt', 'webPushSubscription'])
+        && data.keys().hasAll(['displayName', 'updatedAt'])
+        && data.displayName is string
+        && data.displayName.size() >= 1
+        && data.displayName.size() <= 50
+        && (!('photoUrl' in data) || data.photoUrl == null || (data.photoUrl is string && data.photoUrl.size() <= 500 && (data.photoUrl == '' || data.photoUrl.matches('^https://.*'))))
+        && (!('fcmToken' in data) || data.fcmToken == null || (data.fcmToken is string && data.fcmToken.size() <= 500))
+        && (!('roomId' in data) || data.roomId == null || isValidFirestoreId(data.roomId))
+        && (!('webPushSubscription' in data) || data.webPushSubscription == null || isValidWebPushSubscription(data.webPushSubscription))
+        && data.updatedAt is timestamp;
+    }
+
+    function hasAuthorizedRoomIdOnCreate(data) {
+      return !('roomId' in data)
+        || data.roomId == null
+        || isMemberOfRoomAfter(data.roomId, request.auth.uid);
+    }
+
+    function hasAuthorizedRoomIdOnUpdate(newData, oldData) {
+      return !('roomId' in newData)
+        || newData.roomId == null
+        || newData.roomId == oldData.get('roomId', null)
+        || isMemberOfRoomAfter(newData.roomId, request.auth.uid);
+    }
+
+    // Allowlists only HTTPS Cloudinary upload URLs for cloud name `uvxsqxjn`.
+    // Update `uvxsqxjn` below if CLOUDINARY_CLOUD_NAME is changed.
+    function isValidCloudinaryImageUrl(url) {
+      return url is string
+        && url.size() >= 10
+        && url.size() <= 1000
+        && url.matches('^https://res\\.cloudinary\\.com/uvxsqxjn/image/upload/.*')
+        && !url.matches('.*\\.\\..*');
+    }
+
+    function isValidMomentMap(moment) {
+      return moment is map
+        && moment.keys().hasOnly(['senderUid', 'type', 'imageUrl', 'caption', 'createdAt'])
+        && moment.keys().hasAll(['senderUid', 'type', 'imageUrl', 'createdAt'])
+        && moment.senderUid == request.auth.uid
+        && moment.type in ['PHOTO', 'DOODLE']
+        && isValidCloudinaryImageUrl(moment.imageUrl)
+        && (!('caption' in moment) || moment.caption == null || (moment.caption is string && moment.caption.size() <= 40))
+        && moment.createdAt is timestamp;
+    }
+
+    function isValidMoodEntry(entry) {
+      return entry is map
+        && entry.keys().hasOnly(['mood', 'updatedAt'])
+        && entry.keys().hasAll(['mood', 'updatedAt'])
+        && entry.mood is string
+        && entry.mood.size() >= 1
+        && entry.mood.size() <= 30
+        && entry.updatedAt is timestamp;
+    }
+
+    function isValidInvitePayload(data) {
+      return data.keys().hasOnly(['creatorUid', 'roomId', 'createdAt', 'expiresAt'])
+        && data.keys().hasAll(['creatorUid', 'roomId', 'createdAt', 'expiresAt'])
+        && data.creatorUid == request.auth.uid
+        && isValidFirestoreId(data.roomId)
+        && data.createdAt is timestamp
+        && data.expiresAt is timestamp
+        && data.expiresAt > data.createdAt
+        && data.expiresAt <= data.createdAt + duration.value(25, 'h')
+        && data.expiresAt <= request.time + duration.value(48, 'h');
+    }
+
+    function isSoloUnpairedRoomWithInvite(roomData, uid, code) {
+      return 'memberUids' in roomData
+        && roomData.memberUids == [uid]
+        && 'activeInviteCode' in roomData
+        && roomData.activeInviteCode == code
+        && 'latestMoment' in roomData
+        && roomData.latestMoment == null;
+    }
+
+    function isValidNewRoom(data) {
+      return data.keys().hasOnly([
+          'memberUids',
+          'widgetSecret',
+          'activeInviteCode',
+          'createdAt',
+          'latestMoment',
+          'memberMoods'
+        ])
+        && data.keys().hasAll([
+          'memberUids',
+          'widgetSecret',
+          'activeInviteCode',
+          'createdAt',
+          'latestMoment',
+          'memberMoods'
+        ])
+        && data.memberUids == [request.auth.uid]
+        && data.widgetSecret is string
+        && data.widgetSecret.size() >= 24
+        && data.widgetSecret.size() <= 128
+        && (data.activeInviteCode == null || isValidInviteCode(data.activeInviteCode))
+        && data.createdAt is timestamp
+        && data.latestMoment == null
+        && data.memberMoods is map
+        && data.memberMoods.size() == 0;
+    }
+
+    function isValidRoomJoinInvite(inviteData, roomId) {
+      return 'roomId' in inviteData
+        && inviteData.roomId == roomId
+        && 'expiresAt' in inviteData
+        && inviteData.expiresAt is timestamp
+        && request.time < inviteData.expiresAt;
+    }
+
+    // (A) Join via valid invite code (atomic transaction by User B without reading rooms/{roomId})
+    function isValidRoomJoin(roomId, newData, oldData) {
+      return 'activeInviteCode' in oldData
+        && isValidInviteCode(oldData.activeInviteCode)
+        && exists(/databases/$(database)/documents/invites/$(oldData.activeInviteCode))
+        && !existsAfter(/databases/$(database)/documents/invites/$(oldData.activeInviteCode))
+        && isValidRoomJoinInvite(
+          get(/databases/$(database)/documents/invites/$(oldData.activeInviteCode)).data,
+          roomId
+        )
+        && 'memberUids' in oldData
+        && oldData.memberUids is list
+        && oldData.memberUids.size() == 1
+        && !(request.auth.uid in oldData.memberUids)
+        && newData.memberUids is list
+        && newData.memberUids.size() == 2
+        && newData.memberUids.hasAll(oldData.memberUids)
+        && request.auth.uid in newData.memberUids
+        && newData.activeInviteCode == null
+        && newData.diff(oldData).affectedKeys().hasOnly(['memberUids', 'activeInviteCode']);
+    }
+
+    // (B) Solo member regenerating invite code while reusing a never-paired room.
+    //     Requires BOTH activeInviteCode is string AND latestMoment == null so a room
+    //     whose partner unpaired (activeInviteCode == null) can NEVER regenerate a code
+    //     or recycle its previously shared widgetSecret.
+    function isValidInviteCodeRefresh(newData, oldData) {
+      return isRoomMember(oldData)
+        && oldData.memberUids.size() == 1
+        && 'activeInviteCode' in oldData
+        && isValidInviteCode(oldData.activeInviteCode)
+        && 'latestMoment' in oldData
+        && oldData.latestMoment == null
+        && newData.diff(oldData).affectedKeys().hasOnly(['activeInviteCode'])
+        && (newData.activeInviteCode == null || isValidInviteCode(newData.activeInviteCode));
+    }
+
+    // (C) Room member sending a visual moment (PHOTO / DOODLE)
+    function isValidLatestMomentUpdate(newData, oldData) {
+      return isRoomMember(oldData)
+        && newData.diff(oldData).affectedKeys().hasOnly(['latestMoment'])
+        && isValidMomentMap(newData.latestMoment);
+    }
+
+    // (D) Room member updating ONLY their own mood badge
+    function isValidOwnMoodUpdate(newData, oldData) {
+      return isRoomMember(oldData)
+        && newData.diff(oldData).affectedKeys().hasOnly(['memberMoods'])
+        && newData.memberMoods is map
+        && newData.memberMoods.size() <= 2
+        && newData.memberMoods.diff(oldData.get('memberMoods', {})).affectedKeys().hasOnly([request.auth.uid])
+        && request.auth.uid in newData.memberMoods
+        && isValidMoodEntry(newData.memberMoods[request.auth.uid]);
+    }
+
+    // (E) Unpair: member removes ONLY their own UID from memberUids
+    function isValidRoomUnpair(newData, oldData) {
+      return isRoomMember(oldData)
+        && newData.diff(oldData).affectedKeys().hasOnly(['memberUids'])
+        && newData.memberUids is list
+        && !(request.auth.uid in newData.memberUids)
+        && oldData.memberUids.hasAll(newData.memberUids)
+        && newData.memberUids.size() == oldData.memberUids.size() - 1;
+    }
+
+    // -------------------------------------------------------------------------
+    // 1. users/{uid}
+    //    - Read: owner OR verified same-room partner (via rooms/{roomId}.memberUids).
+    //    - Write: STRICTLY owner only, strict schema, authoritative roomId check.
+    // -------------------------------------------------------------------------
+    match /users/{uid} {
+      allow get: if isOwner(uid) || isSameRoomPartner(uid, resource.data);
+      allow list: if false;
+
+      allow create: if isOwner(uid)
+        && isValidUserPayload(request.resource.data)
+        && hasAuthorizedRoomIdOnCreate(request.resource.data);
+
+      allow update: if isOwner(uid)
+        && isValidUserPayload(request.resource.data)
+        && hasAuthorizedRoomIdOnUpdate(request.resource.data, resource.data);
+
+      allow delete: if isOwner(uid);
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. invites/{code}  (6-char uppercase alphanumeric, expires in 24h)
+    //    - Get: any signed-in user who knows the exact 6-char code.
+    //    - List: DENIED to prevent scraping active invite codes.
+    //    - Create: creator must own the solo unpaired room (checked via getAfter so
+    //      single-batch room + invite creation works atomically).
+    //    - Delete: creator can cancel anytime, OR User B can delete it inside
+    //      the atomic Join Transaction when joining the room before expiry.
+    // -------------------------------------------------------------------------
+    match /invites/{code} {
+      allow get: if isSignedIn() && isValidInviteCode(code);
+      allow list: if false;
+
+      allow create: if isSignedIn()
+        && isValidInviteCode(code)
+        && isValidInvitePayload(request.resource.data)
+        && existsAfter(/databases/$(database)/documents/rooms/$(request.resource.data.roomId))
+        && isSoloUnpairedRoomWithInvite(
+          getAfter(/databases/$(database)/documents/rooms/$(request.resource.data.roomId)).data,
+          request.auth.uid,
+          code
+        );
+
+      allow update: if false;
+
+      allow delete: if isSignedIn() && (
+        resource.data.creatorUid == request.auth.uid
+        || (
+          'expiresAt' in resource.data
+          && resource.data.expiresAt is timestamp
+          && request.time < resource.data.expiresAt
+          && 'roomId' in resource.data
+          && isMemberOfRoomAfter(resource.data.roomId, request.auth.uid)
+        )
+      );
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. rooms/{roomId}
+    //    - Get: ONLY current room members (widgetSecret never leaks to strangers).
+    //    - List: DENIED.
+    //    - Create: solo creator initializing room with widgetSecret & empty moods.
+    //    - Update: strictly separated by operation so latestMoment, memberMoods,
+    //      widgetSecret, and memberUids never overwrite each other.
+    // -------------------------------------------------------------------------
+    match /rooms/{roomId} {
+      allow get: if isRoomMember(resource.data);
+      allow list: if false;
+
+      allow create: if isSignedIn()
+        && isValidFirestoreId(roomId)
+        && isValidNewRoom(request.resource.data);
+
+      allow update: if isSignedIn() && (
+        isValidRoomJoin(roomId, request.resource.data, resource.data)
+        || isValidInviteCodeRefresh(request.resource.data, resource.data)
+        || isValidLatestMomentUpdate(request.resource.data, resource.data)
+        || isValidOwnMoodUpdate(request.resource.data, resource.data)
+        || isValidRoomUnpair(request.resource.data, resource.data)
+      );
+
+      allow delete: if isRoomMember(resource.data) && resource.data.memberUids.size() <= 1;
+
+      // -----------------------------------------------------------------------
+      // 3b. rooms/{roomId}/moments/{momentId} (Gallery history, latest 30)
+      // -----------------------------------------------------------------------
+      match /moments/{momentId} {
+        allow read: if isMemberOfExistingRoom(roomId);
+
+        allow create: if isMemberOfExistingRoom(roomId)
+          && isValidMomentMap(request.resource.data);
+
+        allow update: if false;
+
+        allow delete: if isMemberOfExistingRoom(roomId)
+          && resource.data.senderUid == request.auth.uid;
+      }
+    }
+
+    // Default deny everything else
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
