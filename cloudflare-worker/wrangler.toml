@@ -1,0 +1,27 @@
+name = "ldr-widget-relay"
+main = "src/index.ts"
+compatibility_date = "2025-01-15"
+
+[observability]
+enabled = true
+
+# Non-secret environment variables (safe to keep here)
+[vars]
+# Cloudinary cloud name used to strictly allowlist image URLs
+CLOUDINARY_CLOUD_NAME = "uvxsqxjn"
+# Allowed CORS origin(s) for Web Companion PWA (single origin or comma-separated)
+# Example: "https://closeby-ldr.pages.dev,http://localhost:5173"
+ALLOWED_ORIGIN = "https://closeby-ldr.pages.dev,http://localhost:5173"
+ALLOWED_ORIGINS = ""
+
+# Secrets MUST be configured via `wrangler secret put` (or `.dev.vars` locally):
+#   npx wrangler secret put FIREBASE_PROJECT_ID
+#   npx wrangler secret put FIREBASE_SERVICE_ACCOUNT_EMAIL
+#   npx wrangler secret put FIREBASE_PRIVATE_KEY
+#   npx wrangler secret put CLOUDINARY_API_KEY
+#   npx wrangler secret put CLOUDINARY_API_SECRET
+#
+# Phase 2 (Web Push PWA iPhone — Safari 16.4+) secrets:
+#   npx wrangler secret put VAPID_PUBLIC_KEY
+#   npx wrangler secret put VAPID_PRIVATE_KEY
+#   npx wrangler secret put VAPID_SUBJECT

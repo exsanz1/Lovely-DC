@@ -1,0 +1,18 @@
+# Copy this file to `.dev.vars` for local development with `npm run dev`
+# NEVER commit `.dev.vars` to version control.
+
+FIREBASE_PROJECT_ID=your-firebase-project-id
+FIREBASE_SERVICE_ACCOUNT_EMAIL=firebase-adminsdk-xxxxx@your-firebase-project-id.iam.gserviceaccount.com
+FIREBASE_PRIVATE_KEY="-----BEGIN PRIVATE KEY-----\nYOUR_PRIVATE_KEY_HERE\n-----END PRIVATE KEY-----\n"
+
+# Cloudinary Signed Upload credentials (Cloudinary Dashboard -> Settings -> API Keys)
+CLOUDINARY_API_KEY=your-cloudinary-api-key
+CLOUDINARY_API_SECRET=your-cloudinary-api-secret
+
+# Web Companion PWA CORS Origin (single URL or comma-separated)
+ALLOWED_ORIGIN=https://your-pwa-domain.pages.dev
+
+# Web Push VAPID Keys (generate free with: npx web-push generate-vapid-keys)
+VAPID_PUBLIC_KEY=your-vapid-public-key-base64url
+VAPID_PRIVATE_KEY=your-vapid-private-key-base64url
+VAPID_SUBJECT=mailto:you@example.com
